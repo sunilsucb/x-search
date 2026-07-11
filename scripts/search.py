@@ -8,6 +8,7 @@ import sys
 import time
 from datetime import datetime
 import signal
+from urllib.parse import urlencode, urlparse
 from urllib.request import Request, HTTPRedirectHandler, build_opener
 from urllib.error import URLError, HTTPError
 
@@ -18,14 +19,25 @@ class _NoRedirect(HTTPRedirectHandler):
 
 
 API_URL = "https://api.x.ai/v1/responses"
+XQUIK_API_URL = "https://xquik.com/api/v1/x/tweets/search"
 DEFAULT_MODEL = "grok-4.20-reasoning"
 TIMEOUT_S = 90
 MAX_RESPONSE_BYTES = 2 * 1024 * 1024  # 2MB default
 MAX_RETRIES = 3
 MAX_HANDLES = 10
+MAX_XQUIK_LIMIT = 200
 DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 HANDLE_RE = re.compile(r"^[a-zA-Z0-9_]{1,15}$")
-FLAGS_WITH_VALUES = {"--handles", "--exclude", "--from", "--to", "--model", "--max-response"}
+FLAGS_WITH_VALUES = {
+    "--exclude",
+    "--from",
+    "--handles",
+    "--limit",
+    "--max-response",
+    "--model",
+    "--provider",
+    "--to",
+}
 
 
 def die(msg: str) -> None:
@@ -41,15 +53,17 @@ def parse_args(argv: list[str]) -> dict:
         "from_date": None,
         "to_date": None,
         "images": False,
+        "limit": 20,
         "video": False,
         "model": DEFAULT_MODEL,
+        "provider": "xai",
         "max_response": MAX_RESPONSE_BYTES,
         "query": [],
     }
 
     if not args or args[0] in ("-h", "--help"):
         print(
-            'Usage: python3 search.py [--handles h1,h2] [--exclude h1,h2] [--from YYYY-MM-DD] [--to YYYY-MM-DD] [--images] [--video] [--model MODEL] [--max-response BYTES] "<query>"',
+            'Usage: python3 search.py [--provider xai|xquik] [--handles h1,h2] [--exclude h1,h2] [--from YYYY-MM-DD] [--to YYYY-MM-DD] [--images] [--video] [--model MODEL] [--limit N] [--max-response BYTES] "<query>"',
             file=sys.stderr,
         )
         sys.exit(0 if args else 1)
@@ -90,6 +104,15 @@ def parse_args(argv: list[str]) -> dict:
         elif not flags_done and arg == "--model":
             i += 1
             options["model"] = expanded[i]
+        elif not flags_done and arg == "--provider":
+            i += 1
+            options["provider"] = expanded[i].lower()
+        elif not flags_done and arg == "--limit":
+            i += 1
+            try:
+                options["limit"] = int(expanded[i])
+            except ValueError:
+                die(f'--limit must be an integer, got "{expanded[i]}".')
         elif not flags_done and arg == "--max-response":
             i += 1
             try:
@@ -158,6 +181,12 @@ def validate(options: dict) -> None:
 
     if options["max_response"] <= 0:
         die("--max-response must be a positive integer.")
+
+    if options["provider"] not in ("xai", "xquik"):
+        die('--provider must be "xai" or "xquik".')
+
+    if options["limit"] < 1 or options["limit"] > MAX_XQUIK_LIMIT:
+        die(f"--limit must be between 1 and {MAX_XQUIK_LIMIT}.")
 
 
 def build_tool_config(options: dict) -> dict:
@@ -253,11 +282,156 @@ def _read_limited(resp, max_bytes: int) -> bytes:
     return b"".join(chunks)
 
 
-def search(options: dict) -> None:
-    api_key = os.environ.get("XAI_API_KEY", "").strip()
-    if not api_key:
-        die("XAI_API_KEY environment variable is not set.")
+def _extract_error_message(raw: bytes) -> str:
+    """Extract a short structured API error without echoing arbitrary bodies."""
+    try:
+        data = json.loads(raw)
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        return ""
 
+    message = ""
+    if isinstance(data, dict):
+        error = data.get("error")
+        if isinstance(error, dict):
+            nested_message = error.get("message")
+            nested_code = error.get("code")
+            if isinstance(nested_message, str):
+                message = nested_message
+            elif isinstance(nested_code, (str, int)):
+                message = str(nested_code)
+        elif isinstance(error, str):
+            message = error
+        if not message:
+            top_message = data.get("message")
+            if isinstance(top_message, str):
+                message = top_message
+    return " ".join(message.split())[:300]
+
+
+def build_xquik_query(options: dict, query: str) -> str:
+    """Translate shared filters into X search operators supported by Xquik."""
+    parts = [query]
+    handles = options.get("handles") or []
+    if len(handles) == 1:
+        parts.append(f"from:{handles[0]}")
+    elif handles:
+        parts.append("(" + " OR ".join(f"from:{handle}" for handle in handles) + ")")
+    parts.extend(f"-from:{handle}" for handle in (options.get("exclude") or []))
+    if options.get("from_date"):
+        parts.append(f"since:{options['from_date']}")
+    if options.get("to_date"):
+        parts.append(f"until:{options['to_date']}")
+    if options.get("images"):
+        parts.append("filter:images")
+    if options.get("video"):
+        parts.append("filter:videos")
+    return " ".join(parts)
+
+
+def build_xquik_url(options: dict, query: str) -> str:
+    api_url = os.environ.get("XQUIK_API_URL", XQUIK_API_URL).strip()
+    parsed = urlparse(api_url)
+    if parsed.scheme != "https" or not parsed.netloc:
+        die("XQUIK_API_URL must be an HTTPS URL.")
+    params = urlencode({
+        "q": build_xquik_query(options, query),
+        "limit": options["limit"],
+        "queryType": "Latest",
+    })
+    return f"{api_url}?{params}"
+
+
+def format_xquik_response(data: dict, query: str) -> dict:
+    tweets = data.get("tweets")
+    if not isinstance(tweets, list):
+        die("Xquik response is missing the tweets array.")
+
+    citations = []
+    lines = []
+    normalized_tweets = []
+    for tweet in tweets:
+        if not isinstance(tweet, dict):
+            continue
+        author = tweet.get("author") if isinstance(tweet.get("author"), dict) else {}
+        raw_username = str(author.get("username") or "")
+        username = raw_username if HANDLE_RE.fullmatch(raw_username) else "unknown"
+        tweet_id = str(tweet.get("id") or "")
+        url = (
+            f"https://x.com/{username}/status/{tweet_id}"
+            if tweet_id.isdigit()
+            else ""
+        )
+        text_value = str(tweet.get("text") or "").strip()
+        created_value = (
+            tweet.get("created")
+            or tweet.get("createdAt")
+            or tweet.get("created_at")
+        )
+        created_at = str(created_value or "")
+        normalized_tweets.append(tweet)
+        header = f"@{username}" + (f" | {created_at}" if created_at else "")
+        lines.append("\n".join(part for part in (header, text_value, url) if part))
+        if url:
+            citations.append({"text": f"@{username}", "url": url})
+
+    return {
+        "status": "completed",
+        "provider": "xquik",
+        "query": query,
+        "text": "\n\n".join(lines),
+        "tweets": normalized_tweets,
+        "citations": citations,
+        "has_more": bool(data.get("has_more", data.get("has_next_page"))),
+        "next_cursor": str(data.get("next_cursor") or ""),
+    }
+
+
+def search_xquik(options: dict, query: str) -> None:
+    api_key = os.environ.get("XQUIK_API_KEY", "").strip()
+    if not api_key:
+        die("XQUIK_API_KEY environment variable is not set.")
+
+    req = Request(
+        build_xquik_url(options, query),
+        headers={
+            "Accept": "application/json",
+            "User-Agent": "OpenClaw/x-search",
+            "x-api-key": api_key,
+            "xquik-api-contract": "2026-04-29",
+        },
+        method="GET",
+    )
+    opener = build_opener(_NoRedirect)
+
+    for attempt in range(MAX_RETRIES + 1):
+        try:
+            with opener.open(req, timeout=TIMEOUT_S) as resp:
+                raw = _read_limited(resp, options["max_response"])
+                data = json.loads(raw)
+            break
+        except HTTPError as e:
+            if e.code == 429 and attempt < MAX_RETRIES:
+                retry_after = e.headers.get("Retry-After", "")
+                wait = int(retry_after) if retry_after.isdigit() else (2 ** attempt)
+                print(f"Rate limited, retrying in {wait}s (attempt {attempt + 1}/{MAX_RETRIES})...", file=sys.stderr)
+                time.sleep(wait)
+                continue
+            raw = e.read(options["max_response"]) if e.fp else b""
+            message = _extract_error_message(raw)
+            die(f"Xquik API error ({e.code})" + (f": {message}" if message else "."))
+        except URLError as e:
+            die(f"Network request failed: {e.reason}")
+        except TimeoutError:
+            die(f"Request timed out after {TIMEOUT_S}s.")
+        except json.JSONDecodeError:
+            die("Failed to parse Xquik response as JSON.")
+        except OSError as e:
+            die(f"Connection error: {e}")
+
+    print(json.dumps(format_xquik_response(data, query), indent=2, ensure_ascii=False))
+
+
+def search(options: dict) -> None:
     query = " ".join(w for w in options["query"] if w).strip()
     if not query:
         print("Error: No search query provided.", file=sys.stderr)
@@ -266,6 +440,14 @@ def search(options: dict) -> None:
             file=sys.stderr,
         )
         sys.exit(1)
+
+    if options["provider"] == "xquik":
+        search_xquik(options, query)
+        return
+
+    api_key = os.environ.get("XAI_API_KEY", "").strip()
+    if not api_key:
+        die("XAI_API_KEY environment variable is not set.")
 
     body = json.dumps({
         "model": options["model"],
@@ -305,11 +487,9 @@ def search(options: dict) -> None:
                 print(f"Rate limited, retrying in {wait}s (attempt {attempt + 1}/{MAX_RETRIES})...", file=sys.stderr)
                 time.sleep(wait)
                 continue
-            try:
-                error_body = e.read().decode("utf-8", errors="replace") if e.fp else ""
-            except Exception:
-                error_body = ""
-            die(f"API error ({e.code}): {error_body}")
+            error_body = e.read(max_response) if e.fp else b""
+            message = _extract_error_message(error_body)
+            die(f"API error ({e.code})" + (f": {message}" if message else "."))
         except URLError as e:
             die(f"Network request failed: {e.reason}")
         except TimeoutError:
