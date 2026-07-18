@@ -215,6 +215,21 @@ def _safe_get(obj: object, key: str, default: object = None) -> object:
     return default
 
 
+def _safe_https_url(value: object) -> str:
+    """Return a public HTTPS URL without embedded credentials."""
+    if not isinstance(value, str):
+        return ""
+    parsed = urlparse(value)
+    if (
+        parsed.scheme != "https"
+        or not parsed.hostname
+        or parsed.username
+        or parsed.password
+    ):
+        return ""
+    return value
+
+
 def format_response(data: dict, query: str) -> dict:
     outputs = _safe_get(data, "output", [])
     if not isinstance(outputs, list):
@@ -242,11 +257,15 @@ def format_response(data: dict, query: str) -> dict:
         for a in (c.get("annotations") or []) if isinstance(a, dict)
     ]
 
-    citations = [
-        {"text": a.get("title", ""), "url": a["url"]}
-        for a in annotations
-        if a.get("type") == "url_citation" and a.get("url")
-    ]
+    citations = []
+    for annotation in annotations:
+        if annotation.get("type") != "url_citation":
+            continue
+        citation_url = _safe_https_url(annotation.get("url"))
+        if citation_url:
+            citations.append(
+                {"text": annotation.get("title", ""), "url": citation_url}
+            )
 
     status = _safe_get(data, "status", "unknown") or "unknown"
     if status not in ("completed", "unknown"):
@@ -269,15 +288,20 @@ def format_response(data: dict, query: str) -> dict:
 
 def _read_limited(resp, max_bytes: int) -> bytes:
     """Read response with a size limit to prevent memory exhaustion."""
+    headers = getattr(resp, "headers", {})
+    content_length = headers.get("Content-Length", "") if headers else ""
+    if str(content_length).isdigit() and int(content_length) > max_bytes:
+        die(f"Response exceeded max size ({max_bytes} bytes).")
+
     chunks = []
     total = 0
     while True:
-        chunk = resp.read(8192)
+        chunk = resp.read(min(8192, max_bytes - total + 1))
         if not chunk:
             break
         total += len(chunk)
         if total > max_bytes:
-            die(f"Response exceeded max size ({max_bytes} bytes). Use --max-response to increase.")
+            die(f"Response exceeded max size ({max_bytes} bytes).")
         chunks.append(chunk)
     return b"".join(chunks)
 
@@ -329,16 +353,12 @@ def build_xquik_query(options: dict, query: str) -> str:
 
 
 def build_xquik_url(options: dict, query: str) -> str:
-    api_url = os.environ.get("XQUIK_API_URL", XQUIK_API_URL).strip()
-    parsed = urlparse(api_url)
-    if parsed.scheme != "https" or not parsed.netloc:
-        die("XQUIK_API_URL must be an HTTPS URL.")
     params = urlencode({
         "q": build_xquik_query(options, query),
         "limit": options["limit"],
         "queryType": "Latest",
     })
-    return f"{api_url}?{params}"
+    return f"{XQUIK_API_URL}?{params}"
 
 
 def format_xquik_response(data: dict, query: str) -> dict:

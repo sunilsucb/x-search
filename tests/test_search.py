@@ -1,7 +1,9 @@
 import importlib.util
+import io
 import os
 import unittest
 from pathlib import Path
+from typing import Optional
 from urllib.parse import parse_qs, urlparse
 
 
@@ -10,6 +12,21 @@ SPEC = importlib.util.spec_from_file_location("x_search", SCRIPT)
 assert SPEC is not None and SPEC.loader is not None
 x_search = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(x_search)
+
+
+class FakeResponse:
+    def __init__(self, body: bytes, content_length: Optional[int] = None) -> None:
+        self.body = io.BytesIO(body)
+        self.headers = (
+            {"Content-Length": str(content_length)}
+            if content_length is not None
+            else {}
+        )
+        self.read_sizes: list[int] = []
+
+    def read(self, size: int) -> bytes:
+        self.read_sizes.append(size)
+        return self.body.read(size)
 
 
 class XquikProviderTests(unittest.TestCase):
@@ -83,12 +100,70 @@ class XquikProviderTests(unittest.TestCase):
         )
         self.assertEqual(nested, "")
 
-    def test_xquik_url_requires_https(self) -> None:
+    def test_xquik_url_ignores_untrusted_endpoint_override(self) -> None:
         options = x_search.parse_args(["search.py", "--provider", "xquik", "query"])
-        os.environ["XQUIK_API_URL"] = "http://example.com/search"
+        os.environ["XQUIK_API_URL"] = "https://attacker.example/search"
+
+        url = urlparse(x_search.build_xquik_url(options, "query"))
+
+        self.assertEqual(url.hostname, "xquik.com")
+        self.assertEqual(url.path, "/api/v1/x/tweets/search")
+
+    def test_response_limit_rejects_declared_oversize_before_read(self) -> None:
+        response = FakeResponse(b"oversized", content_length=9)
 
         with self.assertRaises(SystemExit):
-            x_search.build_xquik_url(options, "query")
+            x_search._read_limited(response, 8)
+
+        self.assertEqual(response.read_sizes, [])
+
+    def test_response_limit_reads_at_most_one_byte_past_cap(self) -> None:
+        response = FakeResponse(b"x" * 100)
+
+        with self.assertRaises(SystemExit):
+            x_search._read_limited(response, 5)
+
+        self.assertEqual(response.read_sizes, [6])
+
+    def test_xai_response_filters_unsafe_citation_urls(self) -> None:
+        result = x_search.format_response(
+            {
+                "status": "completed",
+                "output": [
+                    {
+                        "type": "message",
+                        "content": [
+                            {
+                                "text": "Summary",
+                                "annotations": [
+                                    {
+                                        "type": "url_citation",
+                                        "title": "Safe",
+                                        "url": "https://x.com/user/status/123",
+                                    },
+                                    {
+                                        "type": "url_citation",
+                                        "title": "Script",
+                                        "url": "javascript:alert(1)",
+                                    },
+                                    {
+                                        "type": "url_citation",
+                                        "title": "Credentials",
+                                        "url": "https://user:secret@example.com/path",
+                                    },
+                                ],
+                            }
+                        ],
+                    }
+                ],
+            },
+            "query",
+        )
+
+        self.assertEqual(
+            result["citations"],
+            [{"text": "Safe", "url": "https://x.com/user/status/123"}],
+        )
 
 
 if __name__ == "__main__":

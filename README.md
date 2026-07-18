@@ -27,6 +27,9 @@ export XQUIK_API_KEY="your-xquik-key"
 
 The Xquik provider sends the key only to the HTTPS search endpoint and blocks redirects.
 
+Xquik is an independent third-party service. Not affiliated with X Corp.
+"Twitter" and "X" are trademarks of X Corp.
+
 ## Usage
 
 ```bash
